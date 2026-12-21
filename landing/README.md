@@ -13,8 +13,10 @@ Open `/es/` or `/en/`. Preview builds omit analytics and block indexing. The Doc
 
 ```sh
 docker build --build-arg ENABLE_ANALYTICS=false -t mcpzt-landing:0.6.0 .
-docker run --rm -p 127.0.0.1:8938:80 mcpzt-landing:0.6.0
+docker run --rm -p 127.0.0.1:8938:8080 mcpzt-landing:0.6.0
 ```
+
+The image runs as `uid=101` (`nginx`) and serves HTTP on port `8080`. Docker and Coolify must publish that container port.
 
 ## Production build
 
@@ -57,6 +59,6 @@ To regenerate policy fixtures, run `generate_policy_fixtures.py --config /path/t
 
 ## CI-gated deployment
 
-The `Landing` workflow tests the static build and Nginx container before its deployment job. That job requires the public product release and all documentation links, then pins Coolify to the exact tested commit and verifies both public HTML pages against the production build. Coolify push-triggered auto-deployment is disabled so it cannot bypass CI.
+The `Landing` workflow tests the static build and unprivileged Nginx container (port `8080`) before its deployment job. That job requires the public product release and all documentation links, then pins Coolify to the exact tested commit and verifies both public HTML pages against the production build. Coolify push-triggered auto-deployment is disabled so it cannot bypass CI.
 
 The `landing-production` GitHub environment accepts only the `landing` branch. It supplies `COOLIFY_URL` and `COOLIFY_APP_UUID` as variables and `COOLIFY_TOKEN` as an encrypted secret; none belongs in source files. The token is exposed only to the deployment step, not pull-request checks. Deployment runs are serialized. A failed release-availability check leaves the existing site running.
