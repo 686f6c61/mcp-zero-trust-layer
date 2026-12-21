@@ -7,7 +7,7 @@ ARG SITE_URL=""
 ARG ENABLE_ANALYTICS="true"
 RUN if [ "$ENABLE_ANALYTICS" = "true" ]; then python landing/build.py --production --site-url "$SITE_URL" --analytics; else python landing/build.py --site-url "$SITE_URL"; fi
 
-FROM nginxinc/nginx-unprivileged:alpine
+FROM nginx/nginx-unprivileged:alpine
 COPY --from=build --chown=nginx:nginx /site/dist /usr/share/nginx/html
 COPY --chown=nginx:nginx nginx.conf /etc/nginx/conf.d/default.conf
 EXPOSE 8080
