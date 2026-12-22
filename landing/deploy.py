@@ -14,7 +14,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 
 class NoRedirect(HTTPRedirectHandler):
-    """Never forward Coolify or Cloudflare Access credentials to a redirect target."""
+    """Never forward GitHub identity credentials to a redirect target."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -60,74 +60,85 @@ def matches_public_html(expected, actual, cf_ray=''):
     return re.fullmatch(rb'[0-9]{10}', timestamp) is not None
 
 
-def access_headers():
-    client_id = os.environ.get('CF_ACCESS_CLIENT_ID', '')
-    client_secret = os.environ.get('CF_ACCESS_CLIENT_SECRET', '')
-    if not client_id or not client_secret:
-        raise RuntimeError('Missing Cloudflare Access service identity (CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET)')
-    return {'CF-Access-Client-Id': client_id, 'CF-Access-Client-Secret': client_secret}
+class GitHubIdentity:
+    """Fetch short-lived GitHub OIDC tokens only from the provided runner endpoint."""
 
+    def __init__(self):
+        self.token = None
+        self.refresh = 0
 
-def api(base, token, path, method='GET', payload=None):
-    headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json', 'Content-Type': 'application/json'}
-    headers.update(access_headers())
-    request = Request(base + '/api/v1' + path,
-        data=json.dumps(payload).encode() if payload is not None else None,
-        headers=headers, method=method)
-    opener = build_opener(NoRedirect())
-    # Only reads may be retried: a timed-out mutation may already have succeeded.
-    attempts = 3 if method == 'GET' else 1
-    for attempt in range(attempts):
+    def __call__(self):
+        if self.token is not None and time.monotonic() < self.refresh:
+            return self.token
+        from urllib.parse import parse_qsl, urlencode, urlunsplit
+        endpoint = urlsplit(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'])
+        if (endpoint.scheme != 'https' or not endpoint.hostname or not endpoint.hostname.endswith('.actions.githubusercontent.com')
+                or endpoint.username or endpoint.password or endpoint.fragment):
+            raise RuntimeError('Unexpected GitHub OIDC token endpoint')
+        query = [(key, value) for key, value in parse_qsl(endpoint.query) if key != 'audience']
+        query.append(('audience', 'mcpzt-landing-relay'))
+        request = Request(urlunsplit(endpoint._replace(query=urlencode(query))),
+                          headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
         try:
-            with opener.open(request, timeout=30) as response:
-                return json.load(response)
-        except HTTPError as error:
-            detail = ''
-            if 300 <= error.code < 400:
-                detail = '; redirect refused (check Access service identity)'
-            elif error.code in {401, 403}:
-                detail = '; authorization refused (check Access policy and Coolify token)'
-            raise RuntimeError(f'Coolify {method} {path}: HTTP {error.code}{detail}') from None
-        except (URLError, TimeoutError):
-            if attempt + 1 == attempts:
-                raise RuntimeError(f'Coolify {method} {path}: connection failed; check runner connectivity') from None
-            print(f'Coolify read connection failed; retry {attempt + 1}/{attempts - 1}', flush=True)
-            time.sleep(5)
+            with build_opener(NoRedirect()).open(request, timeout=15) as response:
+                self.token = json.load(response)['value']
+        except (HTTPError, URLError, ValueError, KeyError):
+            raise RuntimeError('Could not obtain GitHub workload identity') from None
+        self.refresh = time.monotonic() + 120
+        return self.token
+
+
+class RelayClient:
+    def __init__(self, base, identity=None):
+        parsed = urlsplit(base)
+        if (parsed.scheme != 'http' or not parsed.hostname or not parsed.hostname.endswith('.ts.net') or parsed.port != 9444
+                or parsed.username or parsed.password or any((parsed.path, parsed.query, parsed.fragment))):
+            raise RuntimeError('Refusing to send credentials outside the private deployment relay')
+        self.base = base
+        self.identity = identity or GitHubIdentity()
+        self.opener = build_opener(NoRedirect())
+
+    def __call__(self, path, method='GET', payload=None):
+        request = Request(self.base + path, data=json.dumps(payload).encode() if payload is not None else None,
+                          headers={'Authorization': 'Bearer ' + self.identity(), 'Content-Type': 'application/json'}, method=method)
+        attempts = 3 if method == 'GET' else 1
+        for attempt in range(attempts):
+            try:
+                with self.opener.open(request, timeout=120) as response:
+                    return json.load(response)
+            except HTTPError as error:
+                code = error.code
+                error.close()
+                raise RuntimeError(f'Private deployment relay {method}: HTTP {code}') from None
+            except (URLError, TimeoutError):
+                if attempt + 1 == attempts:
+                    raise RuntimeError(f'Private deployment relay {method}: connection failed; check Tailnet connectivity') from None
+                time.sleep(5)
 
 
 def main():
-    base = os.environ['COOLIFY_URL'].rstrip('/')
-    token = os.environ['COOLIFY_TOKEN']
-    application = os.environ['COOLIFY_APP_UUID']
+    relay = RelayClient(os.environ['MCPZT_RELAY_URL'])
     commit = os.environ['GITHUB_SHA']
-    parsed = urlsplit(base)
-    if parsed.scheme != 'https' or parsed.netloc != 'panel.686f6c61.dev' or any((parsed.path, parsed.query, parsed.fragment)):
-        raise RuntimeError('Refusing to send credentials to an unexpected Coolify origin')
-    if not token:
-        raise RuntimeError('Missing Coolify token')
-    assert re.fullmatch(r'[a-zA-Z0-9]+', application)
-    assert re.fullmatch(r'[a-f0-9]{40}', commit)
-    assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == commit
-    access_headers()  # Fail before any requests if the environment secrets are incomplete.
-    app = api(base, token, '/applications/' + application)
-    assert app['git_branch'] == 'landing', 'Refusing a non-landing application'
-    assert app['git_repository'].removesuffix('.git').endswith('686f6c61/mcp-zero-trust-layer')
-    api(base, token, '/applications/' + application, 'PATCH',
-        {'git_commit_sha': commit, 'is_auto_deploy_enabled': False})
-    queued = api(base, token, '/deploy', 'POST', {'uuid': application, 'force': False})
-    deployments = queued.get('deployments', [])
-    assert len(deployments) == 1, 'Expected one queued deployment'
-    deployment = deployments[0]['deployment_uuid']
+    if not re.fullmatch(r'[a-f0-9]{40}', commit) or subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() != commit:
+        raise RuntimeError('Refusing to deploy untested commit')
+    preflight = relay('/preflight')
+    if preflight.get('ok') is not True or preflight.get('application_matches') is not True or preflight.get('enabled') is not True:
+        raise RuntimeError('Private relay not ready; operator activation required')
+    queued = relay('/deploy', 'POST', {'commit': commit})
+    deployment = queued.get('deployment_uuid')
+    if queued.get('commit') != commit or not isinstance(deployment, str) or not re.fullmatch(r'[a-zA-Z0-9]+', deployment):
+        raise RuntimeError('Relay deployment identity mismatch')
     print(f'Queued deployment {deployment} for {commit}', flush=True)
     previous = None
     for _ in range(120):
-        state = api(base, token, '/deployments/' + deployment)
+        state = relay('/deployments/' + deployment)
         status = state['status']
+        if state.get('commit') != commit:
+            raise RuntimeError('Deployment revision mismatch')
         if status != previous:
             print('Deployment:', status, flush=True)
             previous = status
         if status == 'finished':
-            assert state['commit'] == commit, 'Deployment revision mismatch'
             break
         if status in {'failed', 'cancelled', 'canceled'}:
             raise RuntimeError('Deployment ' + status)
