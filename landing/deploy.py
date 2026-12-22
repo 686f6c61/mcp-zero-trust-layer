@@ -1,4 +1,6 @@
 """Deploy the CI-tested landing commit through Coolify and verify public bytes."""
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -8,57 +10,135 @@ import subprocess
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 
-def api(base, token, path, method='GET', payload=None):
-    request = Request(base + '/api/v1' + path,
-        data=json.dumps(payload).encode() if payload is not None else None,
-        headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json', 'Content-Type': 'application/json'},
-        method=method)
-    # Only reads may be retried: a timed-out mutation may already have succeeded.
-    attempts = 3 if method == 'GET' else 1
-    for attempt in range(attempts):
+class NoRedirect(HTTPRedirectHandler):
+    """Never forward GitHub identity credentials to a redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# The Cloudflare edge can inject a script into HTML responses, even with no-cache.
+# Accept only the observed JavaScript Detections template with the current CF-Ray
+# and a base64-encoded numeric timestamp; any other modification still fails.
+CF_JSD_TEMPLATE = (
+    b'<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWin'
+    b'dow.document);if(b){var d=b.createElement(\'script\');d.innerHTML="window.__CF$cv$params={'
+    b"r:'__RAY__',t:'__TIME__'};var l=window.parent.location,o;try{o=new URL(l.origin).origin}"
+    b"catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/cha"
+    b"llenge-platform/scripts/jsd/main.js?ray=__RAY__',a=document.createElement('script');a.sr"
+    b'c=o?new URL(u,o).href:u;document.getElementsByTagName(\'head\')[0].appendChild(a);";b.getE'
+    b"lementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createEleme"
+    b"nt('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left"
+    b"=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('lo"
+    b"ading'!==document.readyState)c();else if(window.addEventListener)document.addEventListen"
+    b"er('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.o"
+    b"nreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadysta"
+    b'techange=e,c())}}}})();</script>'
+)
+
+
+def matches_public_html(expected, actual, cf_ray=''):
+    if actual == expected:
+        return True
+    ray_text = cf_ray.split('-', 1)[0]
+    if not re.fullmatch(r'[a-f0-9]{16}', ray_text) or expected.count(b'</body>') != 1:
+        return False
+    ray = ray_text.encode('ascii')
+    template = re.escape(CF_JSD_TEMPLATE.replace(b'__RAY__', ray))
+    template = template.replace(re.escape(b'__TIME__'), rb'([A-Za-z0-9+/]{12,24}={0,2})')
+    before, after = expected.split(b'</body>')
+    match = re.fullmatch(re.escape(before) + template + re.escape(b'</body>' + after), actual)
+    if not match:
+        return False
+    try:
+        timestamp = base64.b64decode(match[1], validate=True)
+    except binascii.Error:
+        return False
+    return re.fullmatch(rb'[0-9]{10}', timestamp) is not None
+
+
+class GitHubIdentity:
+    """Fetch short-lived GitHub OIDC tokens only from the provided runner endpoint."""
+
+    def __init__(self):
+        self.token = None
+        self.refresh = 0
+
+    def __call__(self):
+        if self.token is not None and time.monotonic() < self.refresh:
+            return self.token
+        from urllib.parse import parse_qsl, urlencode, urlunsplit
+        endpoint = urlsplit(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'])
+        if (endpoint.scheme != 'https' or not endpoint.hostname or not endpoint.hostname.endswith('.actions.githubusercontent.com')
+                or endpoint.username or endpoint.password or endpoint.fragment):
+            raise RuntimeError('Unexpected GitHub OIDC token endpoint')
+        query = [(key, value) for key, value in parse_qsl(endpoint.query) if key != 'audience']
+        query.append(('audience', 'mcpzt-landing-relay'))
+        request = Request(urlunsplit(endpoint._replace(query=urlencode(query))),
+                          headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
         try:
-            with urlopen(request, timeout=30) as response:
-                return json.load(response)
-        except HTTPError as error:
-            raise RuntimeError(f'Coolify {method} {path}: HTTP {error.code}') from None
-        except (URLError, TimeoutError):
-            if attempt + 1 == attempts:
-                raise RuntimeError(f'Coolify {method} {path}: connection failed; check runner connectivity') from None
-            print(f'Coolify read connection failed; retry {attempt + 1}/{attempts - 1}', flush=True)
-            time.sleep(5)
+            with build_opener(NoRedirect()).open(request, timeout=15) as response:
+                self.token = json.load(response)['value']
+        except (HTTPError, URLError, ValueError, KeyError):
+            raise RuntimeError('Could not obtain GitHub workload identity') from None
+        self.refresh = time.monotonic() + 120
+        return self.token
+
+
+class RelayClient:
+    def __init__(self, base, identity=None):
+        parsed = urlsplit(base)
+        if (parsed.scheme != 'http' or not parsed.hostname or not parsed.hostname.endswith('.ts.net') or parsed.port != 9444
+                or parsed.username or parsed.password or any((parsed.path, parsed.query, parsed.fragment))):
+            raise RuntimeError('Refusing to send credentials outside the private deployment relay')
+        self.base = base
+        self.identity = identity or GitHubIdentity()
+        self.opener = build_opener(NoRedirect())
+
+    def __call__(self, path, method='GET', payload=None):
+        request = Request(self.base + path, data=json.dumps(payload).encode() if payload is not None else None,
+                          headers={'Authorization': 'Bearer ' + self.identity(), 'Content-Type': 'application/json'}, method=method)
+        attempts = 3 if method == 'GET' else 1
+        for attempt in range(attempts):
+            try:
+                with self.opener.open(request, timeout=120) as response:
+                    return json.load(response)
+            except HTTPError as error:
+                code = error.code
+                error.close()
+                raise RuntimeError(f'Private deployment relay {method}: HTTP {code}') from None
+            except (URLError, TimeoutError):
+                if attempt + 1 == attempts:
+                    raise RuntimeError(f'Private deployment relay {method}: connection failed; check Tailnet connectivity') from None
+                time.sleep(5)
 
 
 def main():
-    base = os.environ['COOLIFY_URL'].rstrip('/')
-    token = os.environ['COOLIFY_TOKEN']
-    application = os.environ['COOLIFY_APP_UUID']
+    relay = RelayClient(os.environ['MCPZT_RELAY_URL'])
     commit = os.environ['GITHUB_SHA']
-    assert urlsplit(base).scheme == 'https' and not urlsplit(base).path
-    assert re.fullmatch(r'[a-zA-Z0-9]+', application)
-    assert re.fullmatch(r'[a-f0-9]{40}', commit)
-    assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == commit
-    app = api(base, token, '/applications/' + application)
-    assert app['git_branch'] == 'landing', 'Refusing a non-landing application'
-    assert app['git_repository'].removesuffix('.git').endswith('686f6c61/mcp-zero-trust-layer')
-    api(base, token, '/applications/' + application, 'PATCH',
-        {'git_commit_sha': commit, 'is_auto_deploy_enabled': False})
-    queued = api(base, token, '/deploy', 'POST', {'uuid': application, 'force': False})
-    deployments = queued.get('deployments', [])
-    assert len(deployments) == 1, 'Expected one queued deployment'
-    deployment = deployments[0]['deployment_uuid']
+    if not re.fullmatch(r'[a-f0-9]{40}', commit) or subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() != commit:
+        raise RuntimeError('Refusing to deploy untested commit')
+    preflight = relay('/preflight')
+    if preflight.get('ok') is not True or preflight.get('application_matches') is not True or preflight.get('enabled') is not True:
+        raise RuntimeError('Private relay not ready; operator activation required')
+    queued = relay('/deploy', 'POST', {'commit': commit})
+    deployment = queued.get('deployment_uuid')
+    if queued.get('commit') != commit or not isinstance(deployment, str) or not re.fullmatch(r'[a-zA-Z0-9]+', deployment):
+        raise RuntimeError('Relay deployment identity mismatch')
     print(f'Queued deployment {deployment} for {commit}', flush=True)
     previous = None
     for _ in range(120):
-        state = api(base, token, '/deployments/' + deployment)
+        state = relay('/deployments/' + deployment)
         status = state['status']
+        if state.get('commit') != commit:
+            raise RuntimeError('Deployment revision mismatch')
         if status != previous:
             print('Deployment:', status, flush=True)
             previous = status
         if status == 'finished':
-            assert state['commit'] == commit, 'Deployment revision mismatch'
             break
         if status in {'failed', 'cancelled', 'canceled'}:
             raise RuntimeError('Deployment ' + status)
@@ -74,14 +154,18 @@ def main():
             try:
                 with urlopen(Request(f'{origin}/{lang}/', headers={'Cache-Control': 'no-cache'}), timeout=30) as response:
                     actual = response.read()
+                    cf_ray = response.headers.get('CF-Ray', '')
             except (HTTPError, URLError):
                 actual = None
-            if actual == expected:
+                cf_ray = ''
+            if actual is not None and matches_public_html(expected, actual, cf_ray):
                 break
             if attempt == 11:
                 raise RuntimeError(f'Public {lang} page differs from tested production build')
             time.sleep(5)
-        print(f'Public {lang} HTML matches build: {hashlib.sha256(actual).hexdigest()}', flush=True)
+        if actual != expected:
+            print(f'Public {lang} HTML includes only the expected Cloudflare JSD injection.', flush=True)
+        print(f'Public {lang} HTML matches build: {hashlib.sha256(expected).hexdigest()}', flush=True)
     print('Exact landing commit deployed and both languages verified.')
 
 

@@ -23,6 +23,7 @@ jobs:
           cache: npm
           cache-dependency-path: landing/package-lock.json
       - run: python3 landing/build.py --site-url https://preview.example
+      - run: python3 -m pip install -r landing/relay-requirements.txt
       - run: python3 -m unittest discover -s landing/tests -p 'test_*.py'
       - run: npm ci --prefix landing
       - run: npx --prefix landing playwright install --with-deps chromium
@@ -47,6 +48,9 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/landing'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
     environment:
       name: landing-production
       url: https://mcp-zero-trust.686f6c61.dev
@@ -63,9 +67,31 @@ jobs:
         run: python3 landing/check_release.py
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Connect dedicated ephemeral deployment identity
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
+        with:
+          oauth-client-id: ${{ secrets.MCPZT_TS_CLIENT_ID }}
+          audience: ${{ secrets.MCPZT_TS_AUDIENCE }}
+          tags: tag:mcpzt-landing-deploy
+          use-cache: 'false'
+      - name: Verify deployment identity isolation
+        env:
+          MCPZT_RELAY_URL: ${{ vars.MCPZT_RELAY_URL }}
+        run: |
+          python3 - <<'PYCODE'
+          import os, socket
+          from urllib.parse import urlsplit
+          host = urlsplit(os.environ['MCPZT_RELAY_URL']).hostname
+          for port in (22, 80, 443, 3001, 8000, 9443, 19443, 19444):
+              try:
+                  connection = socket.create_connection((host, port), timeout=2)
+              except OSError:
+                  continue
+              connection.close()
+              raise SystemExit(f'Deployment identity has unexpected access to port {port}')
+          print('Other management ports inaccessible')
+          PYCODE
       - name: Deploy exact commit and verify public pages
         run: python3 landing/deploy.py
         env:
-          COOLIFY_URL: ${{ vars.COOLIFY_URL }}
-          COOLIFY_APP_UUID: ${{ vars.COOLIFY_APP_UUID }}
-          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          MCPZT_RELAY_URL: ${{ vars.MCPZT_RELAY_URL }}

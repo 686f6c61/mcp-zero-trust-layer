@@ -1,56 +1,102 @@
-"""Exercise deployment guards without contacting Coolify or a public site."""
+"""Exercise deployment guards without contacting the private relay or a public site."""
 import importlib.util
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
-spec=importlib.util.spec_from_file_location('landing_deploy',Path(__file__).resolve().parents[1]/'deploy.py')
-deploy=importlib.util.module_from_spec(spec)
+spec = importlib.util.spec_from_file_location('landing_deploy', Path(__file__).resolve().parents[1] / 'deploy.py')
+deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 
+
+def public_response():
+    body = io.BytesIO(b'expected-html')
+    body.headers = {}
+    return body
+
+
 class DeployTests(unittest.TestCase):
-    def run_deploy(self,branch='landing',status='finished',revision=None):
-        commit='a'*40
+    def run_deploy(self, status='finished', revision=None, enabled=True):
+        commit = 'a' * 40
         with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp)
+            root = Path(temp)
             (root/'landing').mkdir()
             (root/'landing/release.json').write_text(json.dumps({'site_url':'https://site.example'}))
-            for lang in ['es','en']:
+            for lang in ['es', 'en']:
                 (root/'dist'/lang).mkdir(parents=True)
                 (root/'dist'/lang/'index.html').write_bytes(b'expected-html')
-            responses=[{'git_branch':branch,'git_repository':'686f6c61/mcp-zero-trust-layer'}, {}, {'deployments':[{'deployment_uuid':'deployment1'}]}, {'status':status,'commit':revision or commit}]
-            with patch.dict('os.environ',{'COOLIFY_URL':'https://coolify.example','COOLIFY_TOKEN':'synthetic-test-token','COOLIFY_APP_UUID':'app1','GITHUB_SHA':commit},clear=True), patch.object(deploy,'__file__',str(root/'landing/deploy.py')), patch.object(deploy.subprocess,'check_output',return_value=commit+'\n'), patch.object(deploy,'api',side_effect=responses) as api, patch.object(deploy,'urlopen',side_effect=lambda *a,**k:io.BytesIO(b'expected-html')) as public:
-                if branch!='landing':
-                    with self.assertRaises(AssertionError): deploy.main()
-                    self.assertEqual(api.call_count,1)
-                    public.assert_not_called()
-                elif status=='failed':
+            responses = [{'ok': True, 'application_matches': True, 'enabled': enabled},
+                         {'commit': commit, 'deployment_uuid': 'deployment1'},
+                         {'status': status, 'commit': revision or commit}]
+            with patch.dict('os.environ', {'MCPZT_RELAY_URL':'http://private.example.ts.net:9444', 'GITHUB_SHA':commit}, clear=True), patch.object(deploy, '__file__', str(root/'landing/deploy.py')), patch.object(deploy.subprocess,'check_output',return_value=commit+'\n'), patch.object(deploy,'RelayClient') as client, patch.object(deploy,'urlopen',side_effect=lambda *a,**k:public_response()) as public:
+                relay = client.return_value
+                relay.side_effect = responses
+                if not enabled:
                     with self.assertRaises(RuntimeError): deploy.main()
+                    self.assertEqual(relay.call_count, 1)
                     public.assert_not_called()
-                elif revision:
-                    with self.assertRaises(AssertionError): deploy.main()
+                elif status == 'failed' or revision:
+                    with self.assertRaises(RuntimeError): deploy.main()
                     public.assert_not_called()
                 else:
                     deploy.main()
-                    self.assertEqual(api.call_args_list[1].args[-1],{'git_commit_sha':commit,'is_auto_deploy_enabled':False})
+                    self.assertEqual(relay.call_args_list[1].args, ('/deploy','POST',{'commit':commit}))
                     self.assertEqual(public.call_count,2)
+                    self.assertTrue(all('Authorization' not in dict(c.args[0].header_items()) for c in public.call_args_list))
+
     def test_deploys_only_exact_commit_and_compares_public_bytes(self): self.run_deploy()
-    def test_wrong_application_branch_is_not_mutated(self): self.run_deploy(branch='main')
+    def test_disabled_relay_never_mutates(self): self.run_deploy(enabled=False)
     def test_failed_deployment_never_reports_public_success(self): self.run_deploy(status='failed')
     def test_finished_wrong_commit_is_rejected(self): self.run_deploy(revision='b'*40)
 
+    def test_private_relay_origin_required(self):
+        for url in ('https://panel.example','http://external.example:9444','http://private.example.ts.net:8000','http://user@private.example.ts.net:9444','http://private.example.ts.net:9444/path'):
+            with self.subTest(url=url), self.assertRaises(RuntimeError): deploy.RelayClient(url)
+
     def test_transient_read_connection_failure_is_retried(self):
-        with patch.object(deploy, 'urlopen', side_effect=[deploy.URLError('timed out'), io.BytesIO(b'{"status":"finished"}')]) as request, patch.object(deploy.time, 'sleep'):
-            self.assertEqual(deploy.api('https://coolify.example', 'synthetic', '/deployments/test'), {'status':'finished'})
-            self.assertEqual(request.call_count, 2)
+        with patch.object(deploy, 'build_opener') as opener, patch.object(deploy.time,'sleep'):
+            request=opener.return_value.open
+            request.side_effect=[deploy.URLError('timed out'), io.BytesIO(b'{"status":"finished"}')]
+            client=deploy.RelayClient('http://private.example.ts.net:9444',identity=lambda:'synthetic-jwt')
+            self.assertEqual(client('/deployments/test'), {'status':'finished'})
+            self.assertEqual(request.call_count,2)
 
     def test_uncertain_mutation_is_never_repeated(self):
-        for method in ['POST', 'PATCH']:
-            with self.subTest(method=method), patch.object(deploy, 'urlopen', side_effect=deploy.URLError('timed out')) as request, patch.object(deploy.time, 'sleep') as sleep:
-                with self.assertRaisesRegex(RuntimeError, 'connection failed'):
-                    deploy.api('https://coolify.example', 'synthetic', '/deploy', method, {})
-                self.assertEqual(request.call_count, 1)
+        with patch.object(deploy,'build_opener') as opener, patch.object(deploy.time,'sleep') as sleep:
+            request=opener.return_value.open
+            request.side_effect=deploy.URLError('timed out')
+            client=deploy.RelayClient('http://private.example.ts.net:9444',identity=lambda:'synthetic-jwt')
+            with self.assertRaisesRegex(RuntimeError,'connection failed'): client('/deploy','POST',{})
+            self.assertEqual(request.call_count,1)
+            sleep.assert_not_called()
+
+    def test_authorization_and_redirect_fail_closed(self):
+        for code in (302, 401, 403):
+            with self.subTest(code=code), patch.object(deploy,'build_opener') as opener, patch.object(deploy.time,'sleep') as sleep:
+                request=opener.return_value.open
+                request.side_effect=deploy.HTTPError('http://private.example.ts.net:9444/preflight',code,'denied',{'Location':'https://other.example'},io.BytesIO(b''))
+                client=deploy.RelayClient('http://private.example.ts.net:9444',identity=lambda:'synthetic-jwt')
+                with self.assertRaisesRegex(RuntimeError,f'HTTP {code}') as failure: client('/preflight')
+                self.assertNotIn('synthetic',str(failure.exception))
+                self.assertEqual(request.call_count,1)
                 sleep.assert_not_called()
+                self.assertEqual(dict(request.call_args.args[0].header_items())['Authorization'],'Bearer synthetic-jwt')
+                self.assertIsInstance(opener.call_args.args[0],deploy.NoRedirect)
+
+    def test_redirect_handler_rejects_all_locations(self):
+        handler=deploy.NoRedirect()
+        for code in (301,302,303,307,308):
+            self.assertIsNone(handler.redirect_request(None,None,code,'redirect',{},'https://other.example'))
+
+    def test_public_html_is_exact_except_recognized_edge_injection(self):
+        expected=b'<html><body>correct</body></html>'
+        ray='a6e08c51d892cc43'
+        injection=deploy.CF_JSD_TEMPLATE.replace(b'__RAY__',ray.encode()).replace(b'__TIME__',b'MTc5Nzk1NzQxNA==')
+        actual=expected.replace(b'</body>',injection+b'</body>')
+        self.assertTrue(deploy.matches_public_html(expected,expected))
+        self.assertTrue(deploy.matches_public_html(expected,actual,ray+'-MAD'))
+        for modified, header in [(actual,'wrong'),(actual.replace(b'correct',b'stale'),ray),(actual.replace(b'createElement',b'unsafeElement'),ray),(actual.replace(b'MTc5Nzk1NzQxNA==',b'YWJjZGVmZ2hpaw=='),ray),(actual.replace(b'</body>',injection+b'</body>'),ray),(expected.replace(b'</body>',b'<script>evil()</script></body>'),ray)]:
+            with self.subTest(header=header): self.assertFalse(deploy.matches_public_html(expected,modified,header))
