@@ -41,17 +41,33 @@ CF_JSD_TEMPLATE = (
 )
 
 
+# Cloudflare Web Analytics may additionally inject one fixed beacon snippet
+# before JSD in some regions. Pin its complete observed bytes by hash and length
+# (including the public site identifier and SRI), never accept an arbitrary token,
+# script URL, integrity attribute, extra script, or transformed page content.
+CF_BEACON_LENGTH = 367
+CF_BEACON_SHA256 = '597f6d42f8a1b735f2dbc43b2f7f8d413e30553b76b07110e2f5b036d1debd81'
+
+
 def matches_public_html(expected, actual, cf_ray=''):
     if actual == expected:
         return True
     ray_text = cf_ray.split('-', 1)[0]
     if not re.fullmatch(r'[a-f0-9]{16}', ray_text) or expected.count(b'</body>') != 1:
         return False
+    before, after = expected.split(b'</body>')
+    suffix = b'</body>' + after
+    if not actual.startswith(before) or not actual.endswith(suffix):
+        return False
+    delta = actual[len(before):-len(suffix)]
+    if hashlib.sha256(delta[:CF_BEACON_LENGTH]).hexdigest() == CF_BEACON_SHA256:
+        delta = delta[CF_BEACON_LENGTH:]
+        if not delta:
+            return True
     ray = ray_text.encode('ascii')
     template = re.escape(CF_JSD_TEMPLATE.replace(b'__RAY__', ray))
     template = template.replace(re.escape(b'__TIME__'), rb'([A-Za-z0-9+/]{12,24}={0,2})')
-    before, after = expected.split(b'</body>')
-    match = re.fullmatch(re.escape(before) + template + re.escape(b'</body>' + after), actual)
+    match = re.fullmatch(template, delta)
     if not match:
         return False
     try:
@@ -182,18 +198,11 @@ def verify_public_pages():
             if actual is not None:
                 detail += f', received SHA-256={hashlib.sha256(actual).hexdigest()}, expected SHA-256={hashlib.sha256(expected).hexdigest()}, bytes={len(actual)}/{len(expected)}'
             if attempt == 11:
-                diagnostic = os.environ.get('MCPZT_PUBLIC_DIAGNOSTICS')
-                if diagnostic and actual is not None and status == 200:
-                    target = Path(diagnostic)
-                    target.mkdir(parents=True, exist_ok=True)
-                    (target / f'{lang}-expected.html').write_bytes(expected)
-                    (target / f'{lang}-public.html').write_bytes(actual)
-                    (target / f'{lang}-metadata.json').write_text(json.dumps({'status':status,'cf_ray':cf_ray}))
                 raise RuntimeError(f'Public {lang} page does not match the tested build ({detail})')
             print(f'Public {lang} check failed ({detail}); retry {attempt+1}/11', flush=True)
             time.sleep(5)
         if actual != expected:
-            print(f'Public {lang} HTML includes only the expected Cloudflare JSD injection.', flush=True)
+            print(f'Public {lang} HTML includes only recognized Cloudflare edge injections.', flush=True)
         print(f'Public {lang} HTML matches build: {hashlib.sha256(expected).hexdigest()}', flush=True)
 
 

@@ -120,3 +120,19 @@ class DeployTests(unittest.TestCase):
                 with self.subTest(response=response),patch.object(deploy,'__file__',str(root/'landing/deploy.py')),patch.object(deploy,'fetch_public_html',return_value=response) as fetch,patch.object(deploy.time,'sleep'):
                     with self.assertRaisesRegex(RuntimeError,'does not match the tested build'):deploy.verify_public_pages()
                     self.assertEqual(fetch.call_count,12)
+
+    def test_exact_pinned_beacon_with_jsd_and_no_other_content(self):
+        import hashlib
+        expected=b'<html><body>correct</body></html>'
+        ray='a6e08c51d892cc43'
+        jsd=deploy.CF_JSD_TEMPLATE.replace(b'__RAY__',ray.encode()).replace(b'__TIME__',b'MTc5Nzk1NzQxNA==')
+        # Synthetic independent fixture; real public beacon is pinned by whole-byte digest.
+        beacon=b'<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/example" data-cf-beacon="synthetic-public-site-id"></script>\n'
+        def injected(extra):return expected.replace(b'</body>',extra+b'</body>')
+        with patch.object(deploy,'CF_BEACON_LENGTH',len(beacon)),patch.object(deploy,'CF_BEACON_SHA256',hashlib.sha256(beacon).hexdigest()):
+            self.assertTrue(deploy.matches_public_html(expected,injected(beacon+jsd),ray+'-EWR'))
+            self.assertTrue(deploy.matches_public_html(expected,injected(beacon),ray))
+            for extra in (beacon.replace(b'example',b'changed')+jsd,beacon.replace(b'synthetic-public-site-id',b'forgedxx-public-site-id')+jsd,beacon+beacon+jsd,beacon+jsd+b'<script>evil()</script>',jsd+beacon):
+                self.assertFalse(deploy.matches_public_html(expected,injected(extra),ray))
+            self.assertFalse(deploy.matches_public_html(expected,injected(beacon+jsd).replace(b'correct',b'tampered'),ray))
+            self.assertFalse(deploy.matches_public_html(expected,injected(beacon+jsd),'wrong-ray'))
