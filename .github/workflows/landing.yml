@@ -25,6 +25,13 @@ jobs:
       - run: python3 landing/build.py --site-url https://preview.example
       - run: python3 -m pip install -r landing/relay-requirements.txt
       - run: python3 -m unittest discover -s landing/tests -p 'test_*.py'
+      # Targeted read-only edge regression: this branch changes no public HTML.
+      # Ordinary PRs may change page content and should not compare to live pages.
+      - name: Verify public edge transport and content (read-only)
+        if: github.event_name == 'pull_request' && github.head_ref == 'fix/landing-edge-verification'
+        run: |
+          python3 landing/build.py --production --analytics
+          python3 landing/deploy.py --verify-public
       - run: npm ci --prefix landing
       - run: npx --prefix landing playwright install --with-deps chromium
       - run: docker build --build-arg ENABLE_ANALYTICS=false -t mcpzt-landing:test .

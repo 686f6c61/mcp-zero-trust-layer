@@ -7,10 +7,11 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -145,29 +146,54 @@ def main():
         time.sleep(10)
     else:
         raise RuntimeError('Deployment timed out')
+    verify_public_pages()
+    print('Exact landing commit deployed and both languages verified.')
+
+
+def fetch_public_html(url):
+    # Use an honest, service-specific HTTP client identity. The default
+    # Python-urllib identity receives 403 from the public edge; this identifies
+    # the automated check explicitly, without pretending to be a browser.
+    request = Request(url, headers={'Cache-Control': 'no-cache', 'Accept': 'text/html',
+                                    'User-Agent': 'MCPZT-Landing-Deployment-Check/1.0'})
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=30) as response:
+            return response.read(), response.headers.get('CF-Ray', ''), response.status
+    except HTTPError as error:
+        code = error.code
+        error.close()
+        return None, '', code
+    except (URLError, TimeoutError):
+        return None, '', None
+
+
+def verify_public_pages():
     root = Path(__file__).resolve().parent
     origin = json.loads((root / 'release.json').read_text())['site_url']
-    # A production build is compared with public output, not only a success status.
+    # A production build is compared against PUBLIC HTTPS output, not merely a
+    # success status or an origin response. Non-200 and content mismatch fail.
     for lang in ['es', 'en']:
         expected = (root.parent / 'dist' / lang / 'index.html').read_bytes()
         for attempt in range(12):
-            try:
-                with urlopen(Request(f'{origin}/{lang}/', headers={'Cache-Control': 'no-cache'}), timeout=30) as response:
-                    actual = response.read()
-                    cf_ray = response.headers.get('CF-Ray', '')
-            except (HTTPError, URLError):
-                actual = None
-                cf_ray = ''
-            if actual is not None and matches_public_html(expected, actual, cf_ray):
+            actual, cf_ray, status = fetch_public_html(f'{origin}/{lang}/')
+            if status == 200 and actual is not None and matches_public_html(expected, actual, cf_ray):
                 break
+            detail = f'HTTP {status}' if status is not None else 'connection failed'
+            if actual is not None:
+                detail += f', received SHA-256={hashlib.sha256(actual).hexdigest()}'
             if attempt == 11:
-                raise RuntimeError(f'Public {lang} page differs from tested production build')
+                raise RuntimeError(f'Public {lang} page does not match the tested build ({detail})')
+            print(f'Public {lang} check failed ({detail}); retry {attempt+1}/11', flush=True)
             time.sleep(5)
         if actual != expected:
             print(f'Public {lang} HTML includes only the expected Cloudflare JSD injection.', flush=True)
         print(f'Public {lang} HTML matches build: {hashlib.sha256(expected).hexdigest()}', flush=True)
-    print('Exact landing commit deployed and both languages verified.')
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:] == ['--verify-public']:
+        verify_public_pages()  # Read-only: no OIDC, no relay, no deployment.
+    elif not sys.argv[1:]:
+        main()
+    else:
+        raise SystemExit('Usage: deploy.py [--verify-public]')

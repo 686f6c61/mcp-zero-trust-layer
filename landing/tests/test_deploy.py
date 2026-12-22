@@ -12,12 +12,6 @@ deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 
 
-def public_response():
-    body = io.BytesIO(b'expected-html')
-    body.headers = {}
-    return body
-
-
 class DeployTests(unittest.TestCase):
     def run_deploy(self, status='finished', revision=None, enabled=True):
         commit = 'a' * 40
@@ -31,7 +25,7 @@ class DeployTests(unittest.TestCase):
             responses = [{'ok': True, 'application_matches': True, 'enabled': enabled},
                          {'commit': commit, 'deployment_uuid': 'deployment1'},
                          {'status': status, 'commit': revision or commit}]
-            with patch.dict('os.environ', {'MCPZT_RELAY_URL':'http://private.example.ts.net:9444', 'GITHUB_SHA':commit}, clear=True), patch.object(deploy, '__file__', str(root/'landing/deploy.py')), patch.object(deploy.subprocess,'check_output',return_value=commit+'\n'), patch.object(deploy,'RelayClient') as client, patch.object(deploy,'urlopen',side_effect=lambda *a,**k:public_response()) as public:
+            with patch.dict('os.environ', {'MCPZT_RELAY_URL':'http://private.example.ts.net:9444', 'GITHUB_SHA':commit}, clear=True), patch.object(deploy, '__file__', str(root/'landing/deploy.py')), patch.object(deploy.subprocess,'check_output',return_value=commit+'\n'), patch.object(deploy,'RelayClient') as client, patch.object(deploy,'fetch_public_html',return_value=(b'expected-html','',200)) as public:
                 relay = client.return_value
                 relay.side_effect = responses
                 if not enabled:
@@ -45,7 +39,7 @@ class DeployTests(unittest.TestCase):
                     deploy.main()
                     self.assertEqual(relay.call_args_list[1].args, ('/deploy','POST',{'commit':commit}))
                     self.assertEqual(public.call_count,2)
-                    self.assertTrue(all('Authorization' not in dict(c.args[0].header_items()) for c in public.call_args_list))
+                    self.assertEqual([c.args[0] for c in public.call_args_list], ['https://site.example/es/','https://site.example/en/'])
 
     def test_deploys_only_exact_commit_and_compares_public_bytes(self): self.run_deploy()
     def test_disabled_relay_never_mutates(self): self.run_deploy(enabled=False)
@@ -100,3 +94,29 @@ class DeployTests(unittest.TestCase):
         self.assertTrue(deploy.matches_public_html(expected,actual,ray+'-MAD'))
         for modified, header in [(actual,'wrong'),(actual.replace(b'correct',b'stale'),ray),(actual.replace(b'createElement',b'unsafeElement'),ray),(actual.replace(b'MTc5Nzk1NzQxNA==',b'YWJjZGVmZ2hpaw=='),ray),(actual.replace(b'</body>',injection+b'</body>'),ray),(expected.replace(b'</body>',b'<script>evil()</script></body>'),ray)]:
             with self.subTest(header=header): self.assertFalse(deploy.matches_public_html(expected,modified,header))
+
+    def test_public_fetch_identifies_monitor_and_never_forwards_auth(self):
+        with patch.object(deploy,'build_opener') as opener:
+            response=io.BytesIO(b'public-html');response.status=200;response.headers={'CF-Ray':'synthetic-ray'}
+            opener.return_value.open.return_value=response
+            actual,ray,status=deploy.fetch_public_html('https://site.example/es/')
+            self.assertEqual((actual,ray,status),(b'public-html','synthetic-ray',200))
+            headers=dict(opener.return_value.open.call_args.args[0].header_items())
+            self.assertEqual(headers['User-agent'],'MCPZT-Landing-Deployment-Check/1.0')
+            self.assertEqual(headers['Accept'],'text/html')
+            self.assertNotIn('Authorization',headers)
+            self.assertIsInstance(opener.call_args.args[0],deploy.NoRedirect)
+
+    def test_public_fetch_blocked_response_not_treated_as_content(self):
+        for status in (302,403,503):
+            with self.subTest(status=status),patch.object(deploy,'build_opener') as opener:
+                opener.return_value.open.side_effect=deploy.HTTPError('https://site.example/es/',status,'denied',{},io.BytesIO(b'body'))
+                self.assertEqual(deploy.fetch_public_html('https://site.example/es/'),(None,'',status))
+
+    def test_public_verification_still_fails_403_or_stale_html(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);(root/'landing').mkdir();(root/'landing/release.json').write_text(json.dumps({'site_url':'https://site.example'}));(root/'dist/es').mkdir(parents=True);(root/'dist/es/index.html').write_bytes(b'expected')
+            for response in ((None,'',403),(b'stale','',200)):
+                with self.subTest(response=response),patch.object(deploy,'__file__',str(root/'landing/deploy.py')),patch.object(deploy,'fetch_public_html',return_value=response) as fetch,patch.object(deploy.time,'sleep'):
+                    with self.assertRaisesRegex(RuntimeError,'does not match the tested build'):deploy.verify_public_pages()
+                    self.assertEqual(fetch.call_count,12)
