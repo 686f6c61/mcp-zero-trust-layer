@@ -180,8 +180,15 @@ def verify_public_pages():
                 break
             detail = f'HTTP {status}' if status is not None else 'connection failed'
             if actual is not None:
-                detail += f', received SHA-256={hashlib.sha256(actual).hexdigest()}'
+                detail += f', received SHA-256={hashlib.sha256(actual).hexdigest()}, expected SHA-256={hashlib.sha256(expected).hexdigest()}, bytes={len(actual)}/{len(expected)}'
             if attempt == 11:
+                diagnostic = os.environ.get('MCPZT_PUBLIC_DIAGNOSTICS')
+                if diagnostic and actual is not None and status == 200:
+                    target = Path(diagnostic)
+                    target.mkdir(parents=True, exist_ok=True)
+                    (target / f'{lang}-expected.html').write_bytes(expected)
+                    (target / f'{lang}-public.html').write_bytes(actual)
+                    (target / f'{lang}-metadata.json').write_text(json.dumps({'status':status,'cf_ray':cf_ray}))
                 raise RuntimeError(f'Public {lang} page does not match the tested build ({detail})')
             print(f'Public {lang} check failed ({detail}); retry {attempt+1}/11', flush=True)
             time.sleep(5)

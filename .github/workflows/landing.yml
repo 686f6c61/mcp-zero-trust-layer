@@ -29,6 +29,8 @@ jobs:
       # Ordinary PRs may change page content and should not compare to live pages.
       - name: Verify public edge transport and content (read-only)
         if: github.event_name == 'pull_request' && github.head_ref == 'fix/landing-edge-verification'
+        env:
+          MCPZT_PUBLIC_DIAGNOSTICS: landing/test-results/public-edge
         run: |
           python3 landing/build.py --production --analytics
           python3 landing/deploy.py --verify-public
