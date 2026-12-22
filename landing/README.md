@@ -61,7 +61,7 @@ To regenerate policy fixtures, run `generate_policy_fixtures.py --config /path/t
 
 The `Landing` workflow tests the static build and unprivileged Nginx container (port `8080`) before its deployment job. That job requires the public product release and all documentation links, then pins Coolify to the exact tested commit and verifies both public HTML pages against the production build. Coolify push-triggered auto-deployment is disabled so it cannot bypass CI.
 
-The `landing-production` GitHub environment accepts only the `landing` branch. It supplies `MCPZT_RELAY_URL` as a variable and `MCPZT_TS_CLIENT_ID` / `MCPZT_TS_AUDIENCE` as protected configuration. There is no Coolify credential, SSH credential, or Cloudflare Access token in GitHub. Deployment runs are serialized; a failed test or release-availability check leaves the existing site running.
+The `landing-production` GitHub environment accepts only the `landing` branch. It supplies `MCPZT_RELAY_URL`, `MCPZT_TS_CLIENT_ID`, and `MCPZT_TS_AUDIENCE` as protected configuration, so the private route is masked in public CI logs. There is no Coolify credential, SSH credential, or Cloudflare Access token in GitHub. Deployment runs are serialized; a failed test or release-availability check leaves the existing site running.
 
 ### Private deployment relay
 

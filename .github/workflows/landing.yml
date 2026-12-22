@@ -83,7 +83,7 @@ jobs:
           use-cache: 'false'
       - name: Verify deployment identity isolation
         env:
-          MCPZT_RELAY_URL: ${{ vars.MCPZT_RELAY_URL }}
+          MCPZT_RELAY_URL: ${{ secrets.MCPZT_RELAY_URL }}
         run: |
           python3 - <<'PYCODE'
           import os, socket
@@ -101,4 +101,4 @@ jobs:
       - name: Deploy exact commit and verify public pages
         run: python3 landing/deploy.py
         env:
-          MCPZT_RELAY_URL: ${{ vars.MCPZT_RELAY_URL }}
+          MCPZT_RELAY_URL: ${{ secrets.MCPZT_RELAY_URL }}
